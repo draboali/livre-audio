@@ -1,6 +1,7 @@
 import { db } from './db.js';
 import { openBook, detectFormat, baseName } from './readers.js';
 import { toChunks, guessLang } from './text.js';
+import { piper, PIPER_VOICES, LANG_NAMES, downloadSizeMb } from './piper.js';
 
 const $ = (s) => document.querySelector(s);
 const el = {
@@ -23,7 +24,20 @@ const el = {
 const synth = window.speechSynthesis;
 const isAndroid = /android/i.test(navigator.userAgent);
 
-const settings = { rate: 1, pitch: 1, voiceURI: null, autoscroll: true, ocr: true, ocrLang: 'fra+eng' };
+// voice : « piper:<voix> » (voix naturelle) ou « sys:<voiceURI> » (voix de l'appareil)
+const settings = { rate: 1, pitch: 1, voice: null, autoscroll: true, ocr: true, ocrLang: 'fra+eng' };
+
+// Lecteur audio des voix naturelles (permet aussi la lecture écran verrouillé).
+const audio = new Audio();
+audio.preload = 'auto';
+const SILENCE = (() => { // 0,1 s de silence, pour « débloquer » le son sur iPhone
+  const n = 2205; const b = new ArrayBuffer(44 + n * 2); const v = new DataView(b);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 22050, true); v.setUint32(28, 44100, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+})();
 const readerOpts = { ocr: true, ocrLang: 'fra+eng' }; // partagé avec le lecteur PDF
 
 const state = {
@@ -33,6 +47,9 @@ const state = {
   cache: new Map(), toc: null,
   voices: [], sleepTimer: null, sleepEnd: false, sleepUntil: 0,
   wakeLock: null, saveTimer: null,
+  audioCache: new Map(), // « section:phrase » → Promise<URL du son>
+  downloaded: new Set(), // voix naturelles présentes sur l'appareil
+  noPiper: false, // l'utilisateur a refusé le téléchargement pour cette séance
 };
 
 /* ------------------------------------------------------------ utilitaires */
@@ -166,39 +183,176 @@ function loadVoices() {
   renderVoiceSelect();
 }
 
-function voiceFor(lang) {
+/** Meilleure voix de l'appareil pour une langue. */
+function systemVoiceFor(lang, uri) {
   const vs = state.voices;
   if (!vs.length) return null;
-  const bookVoice = state.book?.voiceURI && vs.find((v) => v.voiceURI === state.book.voiceURI);
-  if (bookVoice) return bookVoice;
-  const chosen = settings.voiceURI && vs.find((v) => v.voiceURI === settings.voiceURI);
   const l = (lang || 'fr').toLowerCase();
-  if (chosen && chosen.lang.toLowerCase().startsWith(l)) return chosen;
+  const chosen = uri && vs.find((v) => v.voiceURI === uri);
+  if (chosen) return chosen;
   const same = vs.filter((v) => v.lang.toLowerCase().replace('_', '-').startsWith(l));
-  const nice = same.find((v) => /natural|neural|premium|enhanced|google/i.test(v.name)) || same.find((v) => v.localService) || same[0];
-  return nice || chosen || vs.find((v) => v.default) || vs[0];
+  return same.find((v) => /natural|neural|premium|enhanced|google/i.test(v.name)) || same.find((v) => v.localService)
+    || same[0] || vs.find((v) => v.default) || vs[0];
+}
+// compatibilité avec la version précédente
+const savedVoice = (v) => (v && !v.includes(':') ? 'sys:' + v : v);
+
+/**
+ * Voix utilisée pour le livre en cours :
+ * { kind: 'piper', key, voice } ou { kind: 'sys', voice: SpeechSynthesisVoice|null }
+ */
+function currentVoice() {
+  const lang = (state.book?.lang || 'fr').slice(0, 2);
+  for (const pref of [savedVoice(state.book?.voiceURI), savedVoice(settings.voice)]) {
+    if (!pref) continue;
+    if (pref.startsWith('piper:') && !state.noPiper && piper.supported) {
+      const v = PIPER_VOICES.find((x) => x.key === pref.slice(6));
+      // la voix choisie ne convient que si elle parle la langue du livre
+      if (v && (v.lang === lang || pref === savedVoice(state.book?.voiceURI))) return { kind: 'piper', key: v.key, voice: v };
+    }
+    if (pref.startsWith('sys:')) {
+      const sv = state.voices.find((x) => x.voiceURI === pref.slice(4));
+      if (sv && (sv.lang.toLowerCase().startsWith(lang) || pref === savedVoice(state.book?.voiceURI))) return { kind: 'sys', voice: sv };
+    }
+  }
+  // Par défaut : une voix naturelle dans la langue du livre (de préférence déjà téléchargée)
+  if (!state.noPiper && piper.supported) {
+    const forLang = PIPER_VOICES.filter((v) => v.lang === lang);
+    const v = forLang.find((x) => state.downloaded.has(x.key.split('#')[0])) || forLang[0];
+    if (v) return { kind: 'piper', key: v.key, voice: v };
+  }
+  return { kind: 'sys', voice: systemVoiceFor(lang) };
 }
 
 function renderVoiceSelect() {
-  const lang = (state.book?.lang || 'fr').toLowerCase();
+  const lang = (state.book?.lang || 'fr').slice(0, 2);
+  const cur = currentVoice();
+  const curValue = cur.kind === 'piper' ? 'piper:' + cur.key : 'sys:' + (cur.voice?.voiceURI || '');
+  el.voiceSelect.innerHTML = '';
+
+  if (piper.supported) {
+    const langs = [...new Set([lang, 'fr', ...PIPER_VOICES.map((v) => v.lang)])].filter((l) => PIPER_VOICES.some((v) => v.lang === l));
+    for (const l of langs) {
+      const g = document.createElement('optgroup');
+      g.label = `Voix naturelles · ${LANG_NAMES[l] || l}`;
+      for (const v of PIPER_VOICES.filter((x) => x.lang === l)) {
+        const o = document.createElement('option');
+        o.value = 'piper:' + v.key;
+        const have = state.downloaded.has(v.key.split('#')[0]);
+        o.textContent = `${v.label}${have ? ' ✓' : ` · ${v.mb} Mo à télécharger`}`;
+        g.appendChild(o);
+      }
+      el.voiceSelect.appendChild(g);
+    }
+  }
+
   const sorted = [...state.voices].sort((a, b) => {
     const ra = a.lang.toLowerCase().startsWith(lang) ? 0 : a.lang.toLowerCase().startsWith('fr') ? 1 : 2;
     const rb = b.lang.toLowerCase().startsWith(lang) ? 0 : b.lang.toLowerCase().startsWith('fr') ? 1 : 2;
     return ra - rb || a.lang.localeCompare(b.lang) || a.name.localeCompare(b.name);
   });
-  const current = voiceFor(lang);
-  el.voiceSelect.innerHTML = '';
-  if (!sorted.length) {
-    el.voiceSelect.innerHTML = '<option>Aucune voix disponible sur cet appareil</option>';
+  if (sorted.length) {
+    const g = document.createElement('optgroup');
+    g.label = 'Voix de l\'appareil (robotiques)';
+    for (const v of sorted) {
+      const o = document.createElement('option');
+      o.value = 'sys:' + v.voiceURI;
+      o.textContent = `${v.name} (${v.lang})${v.localService ? '' : ' · en ligne'}`;
+      g.appendChild(o);
+    }
+    el.voiceSelect.appendChild(g);
+  }
+  el.voiceSelect.value = curValue;
+  el.pitchInput.disabled = cur.kind === 'piper';
+}
+
+async function refreshDownloaded() {
+  state.downloaded = await piper.downloadedModels();
+}
+
+/**
+ * Vérifie qu'une voix naturelle est prête (la télécharge si besoin, avec accord).
+ * Renvoie false si l'utilisateur préfère la voix de l'appareil.
+ */
+async function ensurePiper(cur) {
+  if (await piper.isDownloaded(cur.key)) {
+    if (piper.model !== cur.key.split('#')[0] || !piper.loading) {
+      busy(`Préparation de la voix ${cur.voice.label.split(' ·')[0]}…`);
+      try { await piper.load(cur.key); } finally { busy(null); }
+    }
+    return true;
+  }
+  const size = downloadSizeMb(cur.voice, await piper.hasBase());
+  const ok = confirm(`Télécharger la voix naturelle « ${cur.voice.label} » ?\n\n`
+    + `Environ ${size} Mo, une seule fois. Ensuite elle fonctionne sans internet, gratuitement et sans limite.\n\n`
+    + 'Annuler = utiliser la voix de l\'appareil pour l\'instant.');
+  if (!ok) { state.noPiper = true; renderVoiceSelect(); return false; }
+  const total = size * 1024 * 1024;
+  busy(`Téléchargement de la voix… 0 %`);
+  try {
+    await piper.load(cur.key, (loaded) => {
+      el.overlayMsg.textContent = `Téléchargement de la voix… ${Math.min(99, Math.floor(loaded / total * 100))} %`;
+    });
+    await refreshDownloaded();
+    renderVoiceSelect();
+    toast('Voix installée ✓ Elle fonctionne maintenant hors ligne.');
+    return true;
+  } catch (err) {
+    console.error(err);
+    alert('Le téléchargement de la voix a échoué :\n' + (err.message || err) + '\n\nVérifiez votre connexion. La voix de l\'appareil sera utilisée.');
+    state.noPiper = true;
+    renderVoiceSelect();
+    return false;
+  } finally {
+    busy(null);
+  }
+}
+
+/* ---- sons pré‑calculés pour les voix naturelles */
+
+function resetAudio() {
+  piper.reset();
+  for (const p of state.audioCache.values()) p.then(URL.revokeObjectURL, () => {});
+  state.audioCache.clear();
+}
+
+function piperAudio(key, section, idx, chunk) {
+  const id = `${section}:${idx}`;
+  if (!state.audioCache.has(id)) {
+    const pause = chunk.endPara ? 550 : 220;
+    const p = piper.synth(key, chunk.t, pause).then((wav) => URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })));
+    p.catch(() => { if (state.audioCache.get(id) === p) state.audioCache.delete(id); });
+    state.audioCache.set(id, p);
+  }
+  // on libère les sons déjà lus
+  for (const [k, p] of state.audioCache) {
+    const [s, i] = k.split(':').map(Number);
+    if (s < state.section || (s === state.section && i < state.sentence - 1)) {
+      p.then(URL.revokeObjectURL, () => {});
+      state.audioCache.delete(k);
+    }
+  }
+  return state.audioCache.get(id);
+}
+
+const AHEAD = 4; // phrases préparées à l'avance
+async function prefetchPiper(key, tok) {
+  const s = state.section;
+  for (let k = 1; k <= AHEAD; k++) {
+    const idx = state.sentence + k;
+    if (idx < state.chunks.length) { piperAudio(key, s, idx, state.chunks[idx]); continue; }
+    if (s + 1 >= state.book.count) return;
+    const next = markParas(await loadChunks(s + 1));
+    if (tok !== state.tok || state.section !== s) return;
+    for (let j = 0; j < Math.min(next.length, AHEAD - k + 1); j++) piperAudio(key, s + 1, j, next[j]);
     return;
   }
-  for (const v of sorted) {
-    const o = document.createElement('option');
-    o.value = v.voiceURI;
-    o.textContent = `${v.name} (${v.lang})${v.localService ? '' : ' · en ligne'}`;
-    if (current && v.voiceURI === current.voiceURI) o.selected = true;
-    el.voiceSelect.appendChild(o);
-  }
+}
+
+/** Marque les fins de paragraphe (pause un peu plus longue). */
+function markParas(chunks) {
+  for (let i = 0; i < chunks.length; i++) chunks[i].endPara = i === chunks.length - 1 || chunks[i + 1].p;
+  return chunks;
 }
 
 /* ------------------------------------------------------------ lecteur */
@@ -213,7 +367,7 @@ function sectionText(i) {
   return state.cache.get(i);
 }
 async function loadChunks(i) {
-  return toChunks(await sectionText(i), state.book.lang);
+  return markParas(toChunks(await sectionText(i), state.book.lang));
 }
 
 async function openPlayer(id, autoplay = false) {
@@ -331,6 +485,8 @@ async function goTo(i, s = 0) {
   i = clamp(i, 0, state.book.count - 1);
   const tok = ++state.tok;
   synth?.cancel();
+  audio.pause();
+  resetAudio();
   el.sectionLabel.textContent = `${state.book.unit} ${fmtNum(i + 1)} / ${fmtNum(state.book.count)} · chargement…`;
   const chunks = await loadChunks(i);
   if (tok !== state.tok) return;
@@ -346,7 +502,8 @@ async function goTo(i, s = 0) {
 
 async function speakCurrent() {
   const tok = ++state.tok;
-  synth.cancel();
+  synth?.cancel();
+  audio.pause();
 
   // Passe aux sections suivantes si on a fini celle-ci (pages vides ignorées).
   while (state.sentence >= state.chunks.length) {
@@ -383,8 +540,45 @@ async function speakCurrent() {
   sectionText(state.section + 1); // préchargement
   if (state.sentence > state.chunks.length - 5) sectionText(state.section + 2);
 
+  const cur = currentVoice();
+  const next = () => {
+    if (tok !== state.tok || !state.playing) return;
+    state.sentence++;
+    speakCurrent();
+  };
+
+  if (cur.kind === 'piper') {
+    // Voix naturelle : son calculé à l'avance puis joué par le lecteur audio.
+    const p = piperAudio(cur.key, state.section, state.sentence, state.chunks[state.sentence]);
+    prefetchPiper(cur.key, tok);
+    let url;
+    try {
+      url = await p;
+    } catch (err) {
+      if (tok !== state.tok || !state.playing) return;
+      if (err.canceled) { setTimeout(() => { if (tok === state.tok) speakCurrent(); }, 50); return; }
+      console.error(err);
+      toast('Erreur de la voix naturelle : ' + err.message);
+      state.sentence++;
+      setTimeout(() => { if (tok === state.tok) speakCurrent(); }, 200);
+      return;
+    }
+    if (tok !== state.tok || !state.playing) return;
+    audio.onended = next;
+    audio.onerror = () => { if (tok === state.tok) next(); };
+    audio.src = url;
+    audio.playbackRate = settings.rate;
+    audio.preservesPitch = true;
+    audio.play().catch((err) => {
+      if (tok !== state.tok) return;
+      if (err.name === 'NotAllowedError') { pause(); toast('Appuyez sur Lecture pour démarrer'); }
+    });
+    return;
+  }
+
+  if (!synth) { pause(); toast('Aucune voix disponible dans ce navigateur'); return; }
   const u = new SpeechSynthesisUtterance(state.chunks[state.sentence].t);
-  const voice = voiceFor(state.book.lang);
+  const voice = cur.voice;
   if (voice) { u.voice = voice; u.lang = voice.lang; } else { u.lang = state.book.lang || 'fr'; }
   u.rate = settings.rate;
   u.pitch = settings.pitch;
@@ -405,10 +599,17 @@ async function speakCurrent() {
   synth.speak(u);
 }
 
-function play() {
-  if (!state.reader) return;
-  if (!synth) { alert('La synthèse vocale n\'est pas disponible dans ce navigateur. Essayez Chrome, Edge ou Safari.'); return; }
-  if (!state.voices.length) loadVoices();
+async function play() {
+  if (!state.reader || state.playing) return;
+  // débloque le son dans le geste de l'utilisateur (obligatoire sur iPhone)
+  audio.onended = audio.onerror = null;
+  audio.src = SILENCE;
+  audio.play().catch(() => {});
+  if (synth && !state.voices.length) loadVoices();
+  let cur = currentVoice();
+  if (cur.kind === 'piper' && !(await ensurePiper(cur))) cur = currentVoice();
+  if (cur.kind === 'sys' && !synth) { alert('Aucune voix disponible dans ce navigateur. Essayez Chrome, Edge ou Safari.'); return; }
+  if (!state.reader || state.playing) return;
   state.playing = true;
   requestWakeLock();
   updateUI();
@@ -419,6 +620,7 @@ function pause() {
   state.playing = false;
   state.tok++;
   synth?.cancel();
+  audio.pause();
   releaseWakeLock();
   updateUI();
   if (state.book) saveNow();
@@ -531,6 +733,8 @@ async function openToc() {
 async function loadSettings() {
   const saved = await db.getSetting('prefs').catch(() => null);
   Object.assign(settings, saved || {});
+  if (!settings.voice && settings.voiceURI) settings.voice = 'sys:' + settings.voiceURI;
+  delete settings.voiceURI;
   readerOpts.ocr = settings.ocr;
   readerOpts.ocrLang = settings.ocrLang;
   el.rateInput.value = settings.rate;
@@ -602,23 +806,45 @@ el.sleepDialog.addEventListener('close', () => {
   el.sleepDialog.returnValue = '';
 });
 
-el.voiceSelect.addEventListener('change', () => {
-  settings.voiceURI = el.voiceSelect.value;
-  if (state.book) { state.book.voiceURI = el.voiceSelect.value; saveNow(); }
+el.voiceSelect.addEventListener('change', async () => {
+  const value = el.voiceSelect.value;
+  settings.voice = value;
+  if (state.book) { state.book.voiceURI = value; saveNow(); }
   saveSettings();
-  restartSpeech();
+  state.noPiper = false;
+  const wasPlaying = state.playing;
+  if (wasPlaying) pause();
+  resetAudio();
+  const cur = currentVoice();
+  el.pitchInput.disabled = cur.kind === 'piper';
+  if (cur.kind === 'piper') {
+    el.settingsDialog.close();
+    await ensurePiper(cur);
+  }
+  if (wasPlaying) play();
 });
 el.rateInput.addEventListener('input', () => {
   settings.rate = Number(el.rateInput.value);
   el.rateOut.textContent = settings.rate.toFixed(1).replace('.', ',') + '×';
+  audio.playbackRate = settings.rate; // voix naturelle : effet immédiat
 });
-el.rateInput.addEventListener('change', () => { saveSettings(); restartSpeech(); });
+el.rateInput.addEventListener('change', () => { saveSettings(); if (currentVoice().kind === 'sys') restartSpeech(); });
 el.pitchInput.addEventListener('input', () => {
   settings.pitch = Number(el.pitchInput.value);
   el.pitchOut.textContent = settings.pitch.toFixed(1).replace('.', ',');
 });
 el.pitchInput.addEventListener('change', () => { saveSettings(); restartSpeech(); });
-el.autoscrollInput.addEventListener('change', () => { settings.autoscroll = el.autoscrollInput.checked; saveSettings(); });
+document.querySelector('#clearVoicesBtn').addEventListener('click', async () => {
+  if (!confirm('Effacer toutes les voix naturelles de cet appareil ?\nVous pourrez les retélécharger plus tard.')) return;
+  pause();
+  resetAudio();
+  await piper.clearAll();
+  await refreshDownloaded();
+  renderVoiceSelect();
+  renderLibrary();
+  toast('Voix naturelles effacées');
+});
+el.autoscrollInput.addEventListener('change',() => { settings.autoscroll = el.autoscrollInput.checked; saveSettings(); });
 el.ocrInput.addEventListener('change', () => {
   settings.ocr = readerOpts.ocr = el.ocrInput.checked;
   state.cache.clear();
@@ -661,8 +887,8 @@ window.addEventListener('pagehide', () => { if (state.book) saveNow(); });
 // Chrome sur ordinateur coupe parfois les voix en ligne après ~15 s : petit réveil régulier.
 setInterval(() => {
   if (!state.playing || isAndroid || !synth?.speaking) return;
-  const v = voiceFor(state.book?.lang);
-  if (v && !v.localService) { synth.pause(); synth.resume(); }
+  const cur = currentVoice();
+  if (cur.kind === 'sys' && cur.voice && !cur.voice.localService) { synth.pause(); synth.resume(); }
 }, 10000);
 
 // Installation
@@ -693,6 +919,7 @@ if ('launchQueue' in window) {
 
 (async function init() {
   await loadSettings();
+  await refreshDownloaded();
   if (synth) {
     loadVoices();
     synth.addEventListener?.('voiceschanged', loadVoices);

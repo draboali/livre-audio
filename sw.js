@@ -1,5 +1,5 @@
 // Service worker : l'application fonctionne hors ligne après la première visite.
-const VERSION = 'livre-audio-v1';
+const VERSION = 'livre-audio-v2';
 const CORE = [
   './',
   'index.html',
@@ -9,6 +9,8 @@ const CORE = [
   'js/db.js',
   'js/readers.js',
   'js/text.js',
+  'js/piper.js',
+  'js/piper-worker.js',
   'icons/icon.svg',
   'icons/icon-192.png',
   'icons/icon-512.png',
@@ -37,7 +39,8 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k)));
+    // on ne touche pas au cache des voix naturelles (« voix-piper »)
+    await Promise.all(keys.filter((k) => k.startsWith('livre-audio-') && k !== VERSION).map((k) => caches.delete(k)));
     await self.clients.claim();
   })());
 });
@@ -47,6 +50,8 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (!url.protocol.startsWith('http')) return;
+  // Voix naturelles : déjà gardées par le moteur de voix lui-même, pas de double stockage.
+  if (url.hostname.endsWith('huggingface.co') || url.hostname.endsWith('hf.co') || (url.pathname.includes('/piper-wasm@') && !url.pathname.endsWith('.js'))) return;
 
   if (url.origin === self.location.origin) {
     // Fichiers de l'app : réseau d'abord (mises à jour), cache si hors ligne.
