@@ -2,6 +2,7 @@ import { db } from './db.js';
 import { openBook, detectFormat, baseName } from './readers.js';
 import { toChunks, guessLang } from './text.js';
 import { piper, PIPER_VOICES, LANG_NAMES, downloadSizeMb } from './piper.js';
+import { DG_VOICES, dgSynth } from './deepgram.js';
 
 const $ = (s) => document.querySelector(s);
 const el = {
@@ -13,7 +14,8 @@ const el = {
   playBtn: $('#playBtn'), prevSectionBtn: $('#prevSectionBtn'), nextSectionBtn: $('#nextSectionBtn'),
   prevSentenceBtn: $('#prevSentenceBtn'), nextSentenceBtn: $('#nextSentenceBtn'),
   tocBtn: $('#tocBtn'), jumpBtn: $('#jumpBtn'), settingsBtn: $('#settingsBtn'), sleepBtn: $('#sleepBtn'), sleepLabel: $('#sleepLabel'),
-  settingsDialog: $('#settingsDialog'), voiceSelect: $('#voiceSelect'), rateInput: $('#rateInput'), rateOut: $('#rateOut'),
+  settingsDialog: $('#settingsDialog'), voiceSelect: $('#voiceSelect'),
+  previewBtn: $('#previewBtn'), dgKeyInput: $('#dgKeyInput'), dgUsage: $('#dgUsage'), rateInput: $('#rateInput'), rateOut: $('#rateOut'),
   pitchInput: $('#pitchInput'), pitchOut: $('#pitchOut'), autoscrollInput: $('#autoscrollInput'), ocrInput: $('#ocrInput'), ocrLangSelect: $('#ocrLangSelect'),
   sleepDialog: $('#sleepDialog'), sleepEndBtn: $('#sleepEndBtn'),
   tocDialog: $('#tocDialog'), tocList: $('#tocList'),
@@ -205,6 +207,10 @@ function currentVoice() {
   const lang = (state.book?.lang || 'fr').slice(0, 2);
   for (const pref of [savedVoice(state.book?.voiceURI), savedVoice(settings.voice)]) {
     if (!pref) continue;
+    if (pref.startsWith('dg:')) {
+      const v = DG_VOICES.find((x) => x.key === pref.slice(3));
+      if (v && (v.lang === lang || pref === savedVoice(state.book?.voiceURI))) return { kind: 'dg', key: v.key, voice: v };
+    }
     if (pref.startsWith('piper:') && !state.noPiper && piper.supported) {
       const v = PIPER_VOICES.find((x) => x.key === pref.slice(6));
       // la voix choisie ne convient que si elle parle la langue du livre
@@ -227,8 +233,20 @@ function currentVoice() {
 function renderVoiceSelect() {
   const lang = (state.book?.lang || 'fr').slice(0, 2);
   const cur = currentVoice();
-  const curValue = cur.kind === 'piper' ? 'piper:' + cur.key : 'sys:' + (cur.voice?.voiceURI || '');
+  const curValue = cur.kind === 'sys' ? 'sys:' + (cur.voice?.voiceURI || '') : `${cur.kind}:${cur.key}`;
   el.voiceSelect.innerHTML = '';
+
+  {
+    const g = document.createElement('optgroup');
+    g.label = `Deepgram · premium en ligne (payant)${settings.dgKey ? '' : ' · clé API requise'}`;
+    for (const v of DG_VOICES) {
+      const o = document.createElement('option');
+      o.value = 'dg:' + v.key;
+      o.textContent = `${v.label} · ${v.price.toFixed(3).replace('.', ',')} $/1000 car.`;
+      g.appendChild(o);
+    }
+    el.voiceSelect.appendChild(g);
+  }
 
   if (piper.supported) {
     const langs = [...new Set([lang, 'fr', ...PIPER_VOICES.map((v) => v.lang)])].filter((l) => PIPER_VOICES.some((v) => v.lang === l));
@@ -263,7 +281,29 @@ function renderVoiceSelect() {
     el.voiceSelect.appendChild(g);
   }
   el.voiceSelect.value = curValue;
-  el.pitchInput.disabled = cur.kind === 'piper';
+  el.pitchInput.disabled = cur.kind !== 'sys';
+  renderDgUsage();
+}
+
+function renderDgUsage() {
+  const n = settings.dgChars || 0;
+  const cost = (settings.dgCost || 0).toFixed(2).replace('.', ',');
+  el.dgUsage.textContent = n
+    ? `Utilisé depuis cet appareil : ${fmtNum(n)} caractères ≈ ${cost} $ (les phrases déjà écoutées ne sont pas refacturées).`
+    : 'Repère : une page de roman ≈ 2 000 caractères ≈ 0,09 $ avec Flux, 0,06 $ avec Aura‑2.';
+}
+
+/** Ouvre les réglages sur le champ de la clé Deepgram. */
+function askDgKey(msg) {
+  el.settingsDialog.showModal();
+  el.dgKeyInput.focus();
+  if (msg) toast(msg, 5000);
+}
+
+function dgVoiceReady() {
+  if (settings.dgKey) return true;
+  askDgKey('Entrez votre clé API Deepgram pour utiliser cette voix');
+  return false;
 }
 
 async function refreshDownloaded() {
@@ -316,11 +356,24 @@ function resetAudio() {
   state.audioCache.clear();
 }
 
-function piperAudio(key, section, idx, chunk) {
+/** Son d'une phrase avec une voix naturelle (Piper, sur l'appareil) ou premium (Deepgram, en ligne). */
+function neuralAudio(cur, section, idx, chunk) {
   const id = `${section}:${idx}`;
   if (!state.audioCache.has(id)) {
-    const pause = chunk.endPara ? 550 : 220;
-    const p = piper.synth(key, chunk.t, pause).then((wav) => URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })));
+    let p;
+    if (cur.kind === 'dg') {
+      p = dgSynth(cur.key, chunk.t, settings.dgKey).then(({ audio, billed }) => {
+        if (billed) {
+          settings.dgChars = (settings.dgChars || 0) + billed;
+          settings.dgCost = (settings.dgCost || 0) + billed / 1000 * cur.voice.price;
+          saveSettingsSoon();
+        }
+        return URL.createObjectURL(new Blob([audio], { type: 'audio/mpeg' }));
+      });
+    } else {
+      const pause = chunk.endPara ? 550 : 220;
+      p = piper.synth(cur.key, chunk.t, pause).then((wav) => URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })));
+    }
     p.catch(() => { if (state.audioCache.get(id) === p) state.audioCache.delete(id); });
     state.audioCache.set(id, p);
   }
@@ -336,15 +389,15 @@ function piperAudio(key, section, idx, chunk) {
 }
 
 const AHEAD = 4; // phrases préparées à l'avance
-async function prefetchPiper(key, tok) {
+async function prefetchAudio(cur, tok) {
   const s = state.section;
   for (let k = 1; k <= AHEAD; k++) {
     const idx = state.sentence + k;
-    if (idx < state.chunks.length) { piperAudio(key, s, idx, state.chunks[idx]); continue; }
+    if (idx < state.chunks.length) { neuralAudio(cur, s, idx, state.chunks[idx]); continue; }
     if (s + 1 >= state.book.count) return;
     const next = markParas(await loadChunks(s + 1));
     if (tok !== state.tok || state.section !== s) return;
-    for (let j = 0; j < Math.min(next.length, AHEAD - k + 1); j++) piperAudio(key, s + 1, j, next[j]);
+    for (let j = 0; j < Math.min(next.length, AHEAD - k + 1); j++) neuralAudio(cur, s + 1, j, next[j]);
     return;
   }
 }
@@ -547,10 +600,11 @@ async function speakCurrent() {
     speakCurrent();
   };
 
-  if (cur.kind === 'piper') {
-    // Voix naturelle : son calculé à l'avance puis joué par le lecteur audio.
-    const p = piperAudio(cur.key, state.section, state.sentence, state.chunks[state.sentence]);
-    prefetchPiper(cur.key, tok);
+  if (cur.kind === 'piper' || cur.kind === 'dg') {
+    // Voix naturelle ou premium : son préparé à l'avance puis joué par le lecteur audio.
+    const chunk = state.chunks[state.sentence];
+    const p = neuralAudio(cur, state.section, state.sentence, chunk);
+    prefetchAudio(cur, tok);
     let url;
     try {
       url = await p;
@@ -558,13 +612,21 @@ async function speakCurrent() {
       if (tok !== state.tok || !state.playing) return;
       if (err.canceled) { setTimeout(() => { if (tok === state.tok) speakCurrent(); }, 50); return; }
       console.error(err);
-      toast('Erreur de la voix naturelle : ' + err.message);
+      if (err.fatal) {
+        pause();
+        resetAudio();
+        if (err.status === 401) askDgKey(err.message + ' : vérifiez-la ci-dessous.');
+        else alert(err.message);
+        return;
+      }
+      toast((cur.kind === 'dg' ? 'Deepgram : ' : 'Erreur de la voix naturelle : ') + err.message);
       state.sentence++;
-      setTimeout(() => { if (tok === state.tok) speakCurrent(); }, 200);
+      setTimeout(() => { if (tok === state.tok) speakCurrent(); }, 500);
       return;
     }
     if (tok !== state.tok || !state.playing) return;
-    audio.onended = next;
+    // les sons Deepgram n'ont presque pas de silence final : petite respiration entre paragraphes
+    audio.onended = cur.kind === 'dg' && chunk.endPara ? () => setTimeout(next, 350) : next;
     audio.onerror = () => { if (tok === state.tok) next(); };
     audio.src = url;
     audio.playbackRate = settings.rate;
@@ -607,6 +669,7 @@ async function play() {
   audio.play().catch(() => {});
   if (synth && !state.voices.length) loadVoices();
   let cur = currentVoice();
+  if (cur.kind === 'dg' && !dgVoiceReady()) return;
   if (cur.kind === 'piper' && !(await ensurePiper(cur))) cur = currentVoice();
   if (cur.kind === 'sys' && !synth) { alert('Aucune voix disponible dans ce navigateur. Essayez Chrome, Edge ou Safari.'); return; }
   if (!state.reader || state.playing) return;
@@ -744,8 +807,13 @@ async function loadSettings() {
   el.autoscrollInput.checked = settings.autoscroll;
   el.ocrInput.checked = settings.ocr;
   el.ocrLangSelect.value = settings.ocrLang;
+  el.dgKeyInput.value = settings.dgKey || '';
 }
 function saveSettings() { db.setSetting('prefs', { ...settings }); }
+let settingsTimer = null;
+function saveSettingsSoon() {
+  if (!settingsTimer) settingsTimer = setTimeout(() => { settingsTimer = null; saveSettings(); renderDgUsage(); }, 3000);
+}
 
 function restartSpeech() { if (state.playing) speakCurrent(); }
 
@@ -816,12 +884,69 @@ el.voiceSelect.addEventListener('change', async () => {
   if (wasPlaying) pause();
   resetAudio();
   const cur = currentVoice();
-  el.pitchInput.disabled = cur.kind === 'piper';
+  el.pitchInput.disabled = cur.kind !== 'sys';
+  if (cur.kind === 'dg' && !settings.dgKey) { el.dgKeyInput.focus(); toast('Entrez votre clé API Deepgram ci-dessous'); return; }
   if (cur.kind === 'piper') {
     el.settingsDialog.close();
     await ensurePiper(cur);
   }
   if (wasPlaying) play();
+});
+
+el.dgKeyInput.addEventListener('change', () => {
+  const key = el.dgKeyInput.value.trim();
+  settings.dgKey = key || null;
+  // Première clé enregistrée : on passe directement sur une voix Deepgram.
+  if (key && !String(settings.voice || '').startsWith('dg:')) {
+    settings.voice = 'dg:' + DG_VOICES[0].key;
+    if (state.book) { state.book.voiceURI = settings.voice; saveNow(); }
+    toast(`Clé enregistrée · voix « ${DG_VOICES[0].label} » sélectionnée`);
+  } else if (key) toast('Clé enregistrée sur cet appareil');
+  saveSettings();
+  pause();
+  resetAudio();
+  renderVoiceSelect();
+});
+
+const SAMPLE = 'Bonjour. Je vais vous lire ce livre, page après page, aussi longtemps que vous le souhaitez.';
+el.previewBtn.addEventListener('click', async () => {
+  const value = el.voiceSelect.value;
+  pause();
+  el.previewBtn.disabled = true;
+  el.previewBtn.textContent = 'Préparation…';
+  try {
+    audio.src = SILENCE; audio.play().catch(() => {});
+    let url = null;
+    if (value.startsWith('dg:')) {
+      if (!settings.dgKey) { el.dgKeyInput.focus(); toast('Entrez d\'abord votre clé API Deepgram'); return; }
+      const v = DG_VOICES.find((x) => x.key === value.slice(3));
+      const { audio: mp3, billed } = await dgSynth(v.key, SAMPLE, settings.dgKey);
+      if (billed) { settings.dgChars = (settings.dgChars || 0) + billed; settings.dgCost = (settings.dgCost || 0) + billed / 1000 * v.price; saveSettings(); renderDgUsage(); }
+      url = URL.createObjectURL(new Blob([mp3], { type: 'audio/mpeg' }));
+    } else if (value.startsWith('piper:')) {
+      const v = PIPER_VOICES.find((x) => x.key === value.slice(6));
+      if (!(await ensurePiper({ kind: 'piper', key: v.key, voice: v }))) return;
+      url = URL.createObjectURL(new Blob([await piper.synth(v.key, SAMPLE, 0)], { type: 'audio/wav' }));
+    } else if (synth) {
+      const u = new SpeechSynthesisUtterance(SAMPLE);
+      const sv = state.voices.find((x) => x.voiceURI === value.slice(4));
+      if (sv) { u.voice = sv; u.lang = sv.lang; }
+      u.rate = settings.rate; u.pitch = settings.pitch;
+      synth.cancel(); synth.speak(u);
+    }
+    if (url) {
+      audio.onended = () => URL.revokeObjectURL(url);
+      audio.onerror = null;
+      audio.src = url;
+      audio.playbackRate = settings.rate;
+      await audio.play();
+    }
+  } catch (err) {
+    alert('Impossible d\'écouter cette voix :\n' + (err.message || err));
+  } finally {
+    el.previewBtn.disabled = false;
+    el.previewBtn.textContent = '▶ Écouter un extrait';
+  }
 });
 el.rateInput.addEventListener('input', () => {
   settings.rate = Number(el.rateInput.value);

@@ -1,5 +1,5 @@
 // Service worker : l'application fonctionne hors ligne après la première visite.
-const VERSION = 'livre-audio-v2';
+const VERSION = 'livre-audio-v3';
 const CORE = [
   './',
   'index.html',
@@ -11,6 +11,7 @@ const CORE = [
   'js/text.js',
   'js/piper.js',
   'js/piper-worker.js',
+  'js/deepgram.js',
   'icons/icon.svg',
   'icons/icon-192.png',
   'icons/icon-512.png',

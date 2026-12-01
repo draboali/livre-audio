@@ -82,6 +82,15 @@
       <label>Voix
         <select id="voiceSelect"></select>
       </label>
+      <button type="button" id="previewBtn">▶ Écouter un extrait</button>
+      <fieldset class="dg-box">
+        <legend>Deepgram · voix premium</legend>
+        <label>Clé API Deepgram
+          <input type="password" id="dgKeyInput" autocomplete="off" spellcheck="false" placeholder="Collez votre clé ici">
+        </label>
+        <p class="note">Créez une clé sur <a href="https://console.deepgram.com/" target="_blank" rel="noopener">console.deepgram.com</a> (rôle « Member » suffit). Elle reste uniquement sur cet appareil. Facturé par Deepgram au caractère lu.</p>
+        <p class="note" id="dgUsage"></p>
+      </fieldset>
       <label>Vitesse <output id="rateOut">1.0×</output>
         <input type="range" id="rateInput" min="0.5" max="3" step="0.1" value="1">
       </label>
