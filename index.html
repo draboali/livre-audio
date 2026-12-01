@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Livre Audio</title>
+  <meta name="description" content="Transformez n'importe quel livre (PDF, EPUB, DOCX, TXT) en livre audio, quelle que soit sa taille.">
+  <meta name="theme-color" content="#1d2b3a">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <button id="backBtn" class="icon-btn" aria-label="Retour à la bibliothèque" hidden>
+      <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+    </button>
+    <h1 id="topTitle">Livre Audio</h1>
+    <button id="installBtn" class="pill" hidden>Installer</button>
+  </header>
+
+  <main>
+    <!-- Bibliothèque -->
+    <section id="libraryView">
+      <label id="dropzone" class="dropzone">
+        <input type="file" id="fileInput" accept=".pdf,.epub,.txt,.text,.md,.markdown,.docx,.html,.htm,application/pdf,application/epub+zip,text/plain" multiple hidden>
+        <svg viewBox="0 0 24 24" class="dz-icon"><path d="M12 5v14M5 12h14"/></svg>
+        <strong>Ajouter un livre</strong>
+        <span>PDF, EPUB, DOCX, TXT, HTML · aucune limite de pages</span>
+        <span class="dz-hint">Cliquez ou déposez un fichier ici</span>
+      </label>
+      <h2 class="section-title">Ma bibliothèque</h2>
+      <ul id="bookList" class="book-list"></ul>
+      <p id="emptyMsg" class="empty">Aucun livre pour l'instant. Ajoutez votre premier livre ci-dessus.</p>
+      <p id="storageInfo" class="storage-info"></p>
+    </section>
+
+    <!-- Lecteur -->
+    <section id="playerView" hidden>
+      <div class="book-head">
+        <h2 id="bookTitle"></h2>
+        <p id="bookAuthor"></p>
+      </div>
+
+      <div class="position">
+        <span id="sectionLabel"></span>
+        <span id="percentLabel"></span>
+      </div>
+      <input type="range" id="seek" min="1" max="1" value="1" aria-label="Position dans le livre">
+      <div class="total-bar"><div id="totalFill"></div></div>
+
+      <article id="textPanel" class="text-panel" aria-live="off"></article>
+
+      <div class="player-bar">
+        <div class="tools">
+          <button id="tocBtn" class="tool"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Sommaire</span></button>
+          <button id="jumpBtn" class="tool"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg><span>Aller à</span></button>
+          <button id="settingsBtn" class="tool"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg><span>Voix</span></button>
+          <button id="sleepBtn" class="tool"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg><span id="sleepLabel">Minuterie</span></button>
+        </div>
+        <div class="controls">
+          <button id="prevSectionBtn" class="ctrl" aria-label="Section précédente"><svg viewBox="0 0 24 24"><path d="M6 5v14M18 5l-9 7 9 7z"/></svg></button>
+          <button id="prevSentenceBtn" class="ctrl" aria-label="Phrase précédente"><svg viewBox="0 0 24 24"><path d="M11 6l-7 6 7 6zM20 6l-7 6 7 6z"/></svg></button>
+          <button id="playBtn" class="ctrl play" aria-label="Lecture">
+            <svg viewBox="0 0 24 24" class="i-play"><path d="M8 5v14l11-7z"/></svg>
+            <svg viewBox="0 0 24 24" class="i-pause"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>
+          </button>
+          <button id="nextSentenceBtn" class="ctrl" aria-label="Phrase suivante"><svg viewBox="0 0 24 24"><path d="M4 6l7 6-7 6zM13 6l7 6-7 6z"/></svg></button>
+          <button id="nextSectionBtn" class="ctrl" aria-label="Section suivante"><svg viewBox="0 0 24 24"><path d="M18 5v14M6 5l9 7-9 7z"/></svg></button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Réglages voix -->
+  <dialog id="settingsDialog" class="sheet">
+    <form method="dialog">
+      <h3>Voix et lecture</h3>
+      <label>Voix
+        <select id="voiceSelect"></select>
+      </label>
+      <label>Vitesse <output id="rateOut">1.0×</output>
+        <input type="range" id="rateInput" min="0.5" max="3" step="0.1" value="1">
+      </label>
+      <label>Tonalité <output id="pitchOut">1.0</output>
+        <input type="range" id="pitchInput" min="0.5" max="1.5" step="0.1" value="1">
+      </label>
+      <label class="check"><input type="checkbox" id="autoscrollInput" checked> Suivre le texte automatiquement</label>
+      <label class="check"><input type="checkbox" id="ocrInput" checked> Reconnaître le texte des pages scannées (OCR, PDF)</label>
+      <label>Langue de l'OCR
+        <select id="ocrLangSelect">
+          <option value="fra+eng">Français + anglais</option>
+          <option value="fra">Français</option>
+          <option value="eng">Anglais</option>
+          <option value="spa">Espagnol</option>
+          <option value="deu">Allemand</option>
+          <option value="ara">Arabe</option>
+        </select>
+      </label>
+      <p class="note">Les voix proviennent de votre appareil. Sur ordinateur, les voix « Google » ou « Natural » sont souvent les plus agréables.</p>
+      <button class="primary" value="close">Fermer</button>
+    </form>
+  </dialog>
+
+  <!-- Minuterie -->
+  <dialog id="sleepDialog" class="sheet">
+    <form method="dialog">
+      <h3>Arrêter la lecture</h3>
+      <div class="choice-list">
+        <button value="0">Désactivée</button>
+        <button value="15">Dans 15 minutes</button>
+        <button value="30">Dans 30 minutes</button>
+        <button value="45">Dans 45 minutes</button>
+        <button value="60">Dans 1 heure</button>
+        <button value="end" id="sleepEndBtn">À la fin de la section</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Sommaire -->
+  <dialog id="tocDialog" class="sheet tall">
+    <form method="dialog">
+      <h3>Sommaire</h3>
+      <ul id="tocList" class="toc-list"></ul>
+      <button class="primary" value="close">Fermer</button>
+    </form>
+  </dialog>
+
+  <!-- Aller à -->
+  <dialog id="jumpDialog" class="sheet">
+    <form id="jumpForm" method="dialog">
+      <h3 id="jumpTitle">Aller à la page</h3>
+      <input type="number" id="jumpInput" min="1" inputmode="numeric">
+      <div class="row">
+        <button value="cancel" formnovalidate>Annuler</button>
+        <button class="primary" value="go">Aller</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="overlay" class="overlay" hidden>
+    <div class="spinner"></div>
+    <p id="overlayMsg">Chargement…</p>
+  </div>
+  <div id="toast" class="toast" role="status"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
